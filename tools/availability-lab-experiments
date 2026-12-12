@@ -18,6 +18,17 @@ import time
 import urllib.error
 import urllib.request
 
+class AcceptanceFailure(RuntimeError):
+ """A safety or acceptance check failed. The experiment must stop and must not report success."""
+
+def require(condition,message):
+ # Never use assert for these checks: python -O / PYTHONOPTIMIZE strips assert statements AND the expressions
+ # inside them, which would silently skip both the check and any side effect (such as a promotion) inside it.
+ if not condition:raise AcceptanceFailure(message)
+
+# Experiments that must each be recorded before success may be reported (in order).
+EXPECTED_CHECKS=['topology-and-scheduled-backups','api-instance-loss','quorum-leader-loss','quorum-majority-loss','verified-transfer-and-pitr-target','postgres-fenced-promotion']
+
 ROOT=Path(__file__).resolve().parent.parent
 DRIVER=ROOT/'tools/availability-lab-local'
 PROJECT='zero-to-prod-availability-lab'
@@ -58,8 +69,8 @@ def request(path,method='GET',body=None):
  except (urllib.error.URLError,TimeoutError):return 0,{}
 
 def submit(title):
- status,item=request('/items','POST',{'title':title});assert status==201,status
- status,job=request(f"/items/{item['id']}/process",'POST');assert status==202,status
+ status,item=request('/items','POST',{'title':title});require(status==201,f'item creation returned {status}')
+ status,job=request(f"/items/{item['id']}/process",'POST');require(status==202,f'processing request returned {status}')
  return job['id']
 
 def completed(job):
@@ -101,27 +112,36 @@ def parse_args(argv=None):
  parser.add_argument('--destroy-primary-volume',action='store_true',help='remove only the fenced, ownership-verified primary volume; requires explicit authorization')
  return parser.parse_args(argv)
 
-def main():
- args=parse_args()
- output=args.output;output.mkdir(parents=True,exist_ok=False)
- assert (STATE/'.ha-lab-owned').read_text().strip()==PROJECT
- assert not (STATE/'.ha-failover-active').exists(),'already promoted: manual recovery required'
- checks=[]
+def write_summary(output,summary):
+ # Atomic replace: a reader sees the previous complete document or the new one, never a partial file.
+ temporary=output/'summary.json.tmp';temporary.write_text(json.dumps(summary,indent=2)+'\n');os.replace(temporary,output/'summary.json')
+
+def run_experiments(args,output,checks,state):
+ """Every safety and acceptance check. Returns the success summary; never writes it, because success is only
+ established once the mandatory cleanup has also succeeded (see main)."""
+ try:owner=(STATE/'.ha-lab-owned').read_text().strip()
+ except OSError as error:raise AcceptanceFailure(f'lab ownership marker unreadable: {error}') from error
+ require(owner==PROJECT,f'lab ownership marker {owner!r} is not {PROJECT!r}')
+ require(not (STATE/'.ha-failover-active').exists(),'already promoted: manual recovery required')
+ state['cleanup_needed']=True   # from here on the lab may have been touched and must be stopped
  def record(name,details):
   checks.append({'name':name,'time_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),**details})
   (output/'results.json').write_text(json.dumps(checks,indent=2)+'\n')
   print(name+': '+json.dumps(details),flush=True)
  paths=list((ROOT/'infra/availability-lab').rglob('*'))+[DRIVER,Path(__file__).resolve()]
  (output/'provenance.json').write_text(json.dumps({'base_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip(),'source_sha256':{str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in paths if p.is_file()},'scope':'new dedicated single-host local lab; no independent-site durability claim'},indent=2)+'\n')
- try:
+ if True:
   wait_until(lambda:request('/ready')[0]==200)
   initial_id=sql('postgres','SELECT system_identifier FROM pg_control_system()')
-  assert sql('pg-standby','SELECT system_identifier FROM pg_control_system()')==initial_id
-  assert sql('pg-standby','SELECT pg_is_in_recovery()')=='t'
-  assert len(quorum()['members'])==3
+  standby_id=sql('pg-standby','SELECT system_identifier FROM pg_control_system()')
+  require(standby_id==initial_id,f'standby system identifier {standby_id!r} differs from the primary {initial_id!r}')
+  standby_state=sql('pg-standby','SELECT pg_is_in_recovery()')
+  require(standby_state=='t',f'standby is not in recovery ({standby_state!r})')
+  members=len(quorum()['members'])
+  require(members==3,f'quorum has {members} members, expected 3')
   backup_count=int(compose('exec','-T','backup','sh','-c',"ls -1d /backups/20* | grep -v '\\.partial$' | wc -l"))
-  assert backup_count>=2,'wait for scheduled verified backups before experimenting'
-  assert backup_count<=3,'retention exceeded'
+  require(backup_count>=2,'wait for scheduled verified backups before experimenting')
+  require(backup_count<=3,'retention exceeded')
   wait_until(lambda:inspect(PROJECT+'-backup-1')['State']['Health']['Status']=='healthy')
   record('topology-and-scheduled-backups',{'system_identifier':initial_id,'standby_in_recovery':True,'quorum_members':3,'verified_backup_generations':backup_count,'backup_health':'healthy','retention_max':3})
 
@@ -136,7 +156,7 @@ def main():
   time.sleep(6);stop.set();thread.join()
   post=[x for x in samples if x[0]>=failed_at]
   last_error=max([x[0]-failed_at for x in post if x[1]!=200],default=0)
-  assert last_error<=10
+  require(last_error<=10,f'API instance loss: errors continued {last_error:.1f}s after the failure (objective 10s)')
   compose('up','-d','--no-deps','--scale','api=2','api')
   record('api-instance-loss',{'requests':len(post),'errors':sum(x[1]!=200 for x in post),'last_error_after_failure_s':last_error,'accepted_job_completed':job,'objective_s':10})
 
@@ -145,11 +165,11 @@ def main():
   jobs=[submit('ha quorum confirmed '+str(i)) for i in range(25)]
   id_list=','.join(map(str,jobs))
   wait_until(lambda:sql('postgres',f'SELECT count(*) FROM outbox_messages WHERE processing_job_id IN ({id_list}) AND published_at IS NOT NULL')=='25')
-  q=quorum();leader=q['leader'];assert leader in NODES
+  q=quorum();leader=q['leader'];require(leader in NODES,f'unknown quorum leader {leader!r}')
   failed_at=time.monotonic();stop_container(NODES[leader],kill=True)
   compose('start','worker')
   wait_until(lambda:all(completed(j) for j in jobs),60)
-  rto=time.monotonic()-failed_at;assert rto<=60
+  rto=time.monotonic()-failed_at;require(rto<=60,f'quorum leader loss: recovery took {rto:.1f}s (objective 60s)')
   compose('start',NODES[leader]);wait_until(all_brokers,120)
   record('quorum-leader-loss',{'leader':leader,'known_confirmed_messages':25,'jobs_completed':25,'rto_s':rto,'objective_s':60,'nodes_rejoined':3})
 
@@ -158,10 +178,10 @@ def main():
   staged=[submit('ha majority backlog '+str(i)) for i in range(10)]
   staged_ids=','.join(map(str,staged))
   wait_until(lambda:sql('postgres',f'SELECT count(*) FROM outbox_messages WHERE processing_job_id IN ({staged_ids}) AND published_at IS NOT NULL')=='10')
-  q=quorum();survivor=q['leader'];lost=[n for n in q['members'] if n!=survivor];assert len(lost)==2
+  q=quorum();survivor=q['leader'];lost=[n for n in q['members'] if n!=survivor];require(len(lost)==2,f'expected two members to stop, found {len(lost)}')
   for n in lost:stop_container(NODES[n])
   extra=submit('ha accepted while quorum unavailable');time.sleep(3)
-  assert sql('postgres',f'SELECT published_at IS NULL FROM outbox_messages WHERE processing_job_id={extra}')=='t'
+  require(sql('postgres',f'SELECT published_at IS NULL FROM outbox_messages WHERE processing_job_id={extra}')=='t','a message was marked published while the quorum was unavailable')
   resumed=time.monotonic();compose('start',NODES[lost[0]]);compose('start','worker')
   wait_until(lambda:all(completed(j) for j in staged+[extra]),60)
   resumed_seconds=time.monotonic()-resumed
@@ -186,28 +206,31 @@ def main():
   # Show asynchronous read staleness; wait for replay before planned failover.
   sql('pg-standby','SELECT pg_wal_replay_pause()')
   sql('postgres',"INSERT INTO public.ha_markers(name) VALUES ('async_gap')")
-  assert sql('pg-standby',"SELECT count(*) FROM public.ha_markers WHERE name='async_gap'")=='0'
+  require(sql('pg-standby',"SELECT count(*) FROM public.ha_markers WHERE name='async_gap'")=='0','asynchronous staleness was not observed while replay was paused')
   sql('pg-standby','SELECT pg_wal_replay_resume()')
   wait_until(lambda:sql('pg-standby',"SELECT count(*) FROM public.ha_markers WHERE name='async_gap'")=='1')
-  assert sql('pg-standby',"SELECT count(*) FROM public.ha_markers WHERE name='after_target'")=='1'
+  require(sql('pg-standby',"SELECT count(*) FROM public.ha_markers WHERE name='after_target'")=='1','standby is missing the committed after_target marker before failover')
   (STATE/'.ha-failover-active').write_text('old primary must remain fenced; reseed/reconcile before failback\n')
   failed_at=time.monotonic();stop_container('postgres')
-  assert not inspect(PROJECT+'-postgres-1')['State']['Running']
-  assert sql('pg-standby','SELECT pg_promote(true,60)')=='t'
-  conf=STATE/'proxies.conf';text=conf.read_text();assert 'server postgres:5432 resolve;' in text
+  # Fencing: the old primary must be confirmed stopped BEFORE the standby is promoted. The promotion is a side
+  # effect, so it is executed first and only its result is checked (never inside a stripped assert).
+  require(not inspect(PROJECT+'-postgres-1')['State']['Running'],'old primary is still running: refusing to promote the standby')
+  promoted=sql('pg-standby','SELECT pg_promote(true,60)')
+  require(promoted=='t',f'standby promotion did not succeed ({promoted!r})')
+  conf=STATE/'proxies.conf';text=conf.read_text();require('server postgres:5432 resolve;' in text,'proxy configuration does not route to the primary as expected')
   conf.write_text(text.replace('server postgres:5432 resolve;','server pg-standby:5432 resolve;'))
   compose('exec','-T','proxies','nginx','-t');compose('exec','-T','proxies','nginx','-s','reload')
   wait_until(lambda:request('/ready')[0]==200,120)
   after_failover=submit('ha after fenced PostgreSQL promotion');wait_until(lambda:completed(after_failover),120)
-  rto=time.monotonic()-failed_at;assert rto<=120
-  assert sql('pg-standby','SELECT pg_is_in_recovery()')=='f'
+  rto=time.monotonic()-failed_at;require(rto<=120,f'PostgreSQL promotion: recovery took {rto:.1f}s (objective 120s)')
+  require(sql('pg-standby','SELECT pg_is_in_recovery()')=='f','promoted standby is still in recovery')
   record('postgres-fenced-promotion',{'old_primary_running':False,'new_primary':'pg-standby','caught_up_marker_preserved':True,'async_staleness_observed_then_replayed':True,'rto_s':rto,'observed_marker_rpo_s':0,'rpo_limit':'caught-up local case only; no bound proved for unreceived WAL/partitions','post_failover_job_completed':after_failover})
 
   # Stop every app/DB writer before the destructive recovery boundary.
   compose('stop','api','worker','pg-standby','proxies')
-  original=inspect(PROJECT+'-postgres-1');assert not original['State']['Running']
-  data=[m for m in original['Mounts'] if m['Destination']=='/var/lib/postgresql'];assert len(data)==1
-  volume=data[0]['Name'];assert volume==PROJECT+'_postgres_data'
+  original=inspect(PROJECT+'-postgres-1');require(not original['State']['Running'],'primary container is running before the recovery boundary')
+  data=[m for m in original['Mounts'] if m['Destination']=='/var/lib/postgresql'];require(len(data)==1,f'expected one primary data mount, found {len(data)}')
+  volume=data[0]['Name'];require(volume==PROJECT+'_postgres_data',f'unexpected primary volume {volume!r}')
   info=json.loads(subprocess.check_output(['docker','volume','inspect',volume],text=True))[0]
   volume=validate_primary_storage(original,info)
   dr_started=time.monotonic()
@@ -216,15 +239,47 @@ def main():
    subprocess.run(['docker','volume','rm',volume],check=True,stdout=subprocess.DEVNULL)
   compose('--profile','recovery','up','-d','--no-deps','--wait','pg-recover')
   wait_until(lambda:sql('pg-recover','SELECT pg_is_in_recovery()')=='f',120)
-  assert sql('pg-recover','SELECT system_identifier FROM pg_control_system()')==initial_id
-  assert sql('pg-recover',"SELECT count(*) FROM public.ha_markers WHERE name='before_target'")=='1'
-  assert sql('pg-recover',"SELECT count(*) FROM public.ha_markers WHERE name IN ('after_target','async_gap')")=='0'
-  assert sql('pg-recover',f'SELECT count(*) FROM processing_jobs WHERE id={after_failover}')=='0'
+  restored_id=sql('pg-recover','SELECT system_identifier FROM pg_control_system()')
+  require(restored_id==initial_id,f'restored system identifier {restored_id!r} differs from the original {initial_id!r}')
+  require(sql('pg-recover',"SELECT count(*) FROM public.ha_markers WHERE name='before_target'")=='1','restore verification failed: before_target marker is not present')
+  require(sql('pg-recover',"SELECT count(*) FROM public.ha_markers WHERE name IN ('after_target','async_gap')")=='0','restore verification failed: data committed after the recovery target is present')
+  require(sql('pg-recover',f'SELECT count(*) FROM processing_jobs WHERE id={after_failover}')=='0','restore verification failed: the post-failover job survived the point-in-time restore')
   mounts=inspect(PROJECT+'-pg-recover-1')['Mounts']
-  assert not any(m.get('Name') in (PROJECT+'_backups',PROJECT+'_wal_archive',PROJECT+'_standby_data',volume) for m in mounts)
-  rto=time.monotonic()-dr_started;assert rto<=600
+  forbidden=[m.get('Name') for m in mounts if m.get('Name') in (PROJECT+'_backups',PROJECT+'_wal_archive',PROJECT+'_standby_data',volume)]
+  require(not forbidden,f'the recovery instance mounts a protected volume: {forbidden}')
+  rto=time.monotonic()-dr_started;require(rto<=600,f'primary recovery took {rto:.1f}s (objective 600s)')
   record('destructive-primary-volume-pitr' if args.destroy_primary_volume else 'preserved-primary-pitr',{'destroyed_volume':volume if args.destroy_primary_volume else None,'primary_volume_preserved':not args.destroy_primary_volume,'ownership_and_stopped_state_verified':True,'restored_system_identifier':initial_id,'restore_source':'verified local transferred copy only','original_backup_archive_standby_not_mounted':True,'before_target_marker_restored':True,'after_target_and_post_failover_data_absent':True,'rto_s':rto,'objective_s':600,'rpo':'intentional named-point recovery; later commits deliberately discarded, not zero-loss DR','target_timestamp':marker})
-  (output/'summary.json').write_text(json.dumps({'experiments_completed':len(checks),'all_assertions_passed':True,'primary_volume_destroyed':args.destroy_primary_volume,'final_state':'all containers stopped; volumes/archive/backup copy retained; primary deleted only with explicit opt-in','remaining_limits':['one host and proxy/operator failure domain','async data loss under unreceived WAL not bounded','no actual independent-site backup survival','no automatic consensus/fencing controller','WAL retention conservative/unbounded across timelines; storage monitoring required']},indent=2)+'\n')
- finally:
-  compose('--profile','recovery','--profile','tools','stop')
+  names=[c['name'] for c in checks]
+  require(names[:len(EXPECTED_CHECKS)]==EXPECTED_CHECKS and len(names)==len(EXPECTED_CHECKS)+1,f'recorded checks {names} are not the complete expected set')
+  return {'experiments_completed':len(checks),'all_assertions_passed':True,'primary_volume_destroyed':args.destroy_primary_volume,'cleanup':'all lab containers stopped (verified: the stop command succeeded)','final_state':'volumes/archive/backup copy retained; primary deleted only with explicit opt-in','remaining_limits':['one host and proxy/operator failure domain','async data loss under unreceived WAL not bounded','no actual independent-site backup survival','no automatic consensus/fencing controller','WAL retention conservative/unbounded across timelines; storage monitoring required']}
+
+def main():
+ args=parse_args()
+ output=args.output;output.mkdir(parents=True,exist_ok=False)
+ checks=[];state={'cleanup_needed':False}
+ # A non-success document exists from the first moment, so a killed or crashed run can never be read as successful. The
+ # success document is written exactly once, only after every experiment AND the mandatory cleanup succeeded.
+ write_summary(output,{'all_assertions_passed':False,'status':'incomplete: the run has not finished','experiments_completed':0})
+ failure=cleanup_error=success=None
+ try:success=run_experiments(args,output,checks,state)
+ except BaseException as error:failure=error
+ cleanup='not attempted: the lab was not touched'
+ if state['cleanup_needed']:
+  try:
+   compose('--profile','recovery','--profile','tools','stop')
+   cleanup='stopped'
+  except BaseException as error:
+   cleanup_error=error;cleanup=f'FAILED: {type(error).__name__}: {error}; containers may still be running'
+ if failure is None and cleanup_error is None:
+  write_summary(output,success);return
+ summary={'experiments_completed':len(checks),'all_assertions_passed':False,'cleanup':cleanup}
+ if failure is not None:summary['failed_with']=f'{type(failure).__name__}: {failure}'
+ if cleanup_error is not None:summary['cleanup_failed_with']=f'{type(cleanup_error).__name__}: {cleanup_error}'
+ write_summary(output,summary)
+ if failure is not None:
+  # The original failure stays the one reported; the cleanup failure is attached, never substituted for it.
+  if cleanup_error is not None and hasattr(failure,'add_note'):failure.add_note(f'cleanup also failed: {type(cleanup_error).__name__}: {cleanup_error}')
+  raise failure
+ raise AcceptanceFailure(f'mandatory cleanup failed after successful experiments: {type(cleanup_error).__name__}: {cleanup_error}') from cleanup_error
+
 if __name__=='__main__':main()

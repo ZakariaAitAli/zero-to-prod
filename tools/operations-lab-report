@@ -7,6 +7,20 @@ from pathlib import Path
 
 SLOS = {'request_availability': .995, 'latency': .99, 'freshness': .99}
 
+# database.json contract (written by tools/operations-lab-experiments): every counter is required.
+COUNTERS = ('jobs', 'succeeded', 'accepted', 'fresh')
+
+# Resource-sampling contract (owner-approved, D14). Samples are expected every NOMINAL_SAMPLE_INTERVAL_S. Timestamps must be strictly
+# increasing: a duplicate or backwards timestamp makes the resource evidence invalid (it is never sorted or clamped). Coverage is
+# measured against the recorded experiment boundaries (traffic_start_unix .. traffic_stopped_unix), so a late first sample or an
+# early last sample is missing coverage. A consecutive pair is usable when its gap is <= MAX_SAMPLE_INTERVAL_S and both samples have
+# containers. Evidence is incomplete when usable coverage is below MIN_RESOURCE_COVERAGE or any single gap (including the gap from
+# the start boundary to the first sample and from the last sample to the stop boundary) exceeds MAX_SAMPLE_INTERVAL_S.
+# Missing or invalid boundaries are an error; there is no fallback to the sampled window.
+NOMINAL_SAMPLE_INTERVAL_S = 10
+MAX_SAMPLE_INTERVAL_S = 30
+MIN_RESOURCE_COVERAGE = .95
+
 
 def ratio(numerator, denominator):
     return numerator / denominator if denominator else None
@@ -25,7 +39,28 @@ def memory_gib(value):
     raise ValueError('unknown memory unit: ' + value)
 
 
-def summarize(rows, incidents, samples, db):
+def database_counters(db, errors):
+    """The four required job counters, or None (with reasons appended to errors). Missing evidence is never zero."""
+    if not isinstance(db, dict):
+        errors.append('database evidence is not an object')
+        return None
+    missing = [name for name in COUNTERS if name not in db]
+    if missing:
+        errors.append('database evidence is missing required counter(s): ' + ', '.join(missing))
+    # bool is an int subclass and floats such as 4.0 or NaN are not counts: only genuine non-negative integers are accepted.
+    invalid = [name for name in COUNTERS if name in db and (type(db[name]) is not int or db[name] < 0)]
+    if invalid:
+        errors.append('database counter(s) must be non-negative integers: '
+                      + ', '.join(f'{name}={db[name]!r}'[:60] for name in invalid))
+    if missing or invalid:
+        return None
+    jobs, succeeded, accepted, fresh = (db[name] for name in COUNTERS)
+    if not fresh <= succeeded <= jobs or succeeded + accepted > jobs:
+        raise ValueError('inconsistent job counters')
+    return db
+
+
+def summarize(rows, incidents, samples, db, boundaries=None):
     errors = []
     completed = []
     for incident in incidents:
@@ -43,36 +78,73 @@ def summarize(rows, incidents, samples, db):
         errors.append("expected one incident each for api, postgres, rabbitmq and worker")
     if not rows:
         errors.append('no requests recorded')
-    jobs, succeeded, fresh = (db.get(key, 0) for key in ('jobs', 'succeeded', 'fresh'))
-    if not 0 <= fresh <= succeeded <= jobs:
-        raise ValueError('inconsistent job counters')
+    counters = database_counters(db, errors)
+    jobs, succeeded, fresh = (counters[key] if counters else None for key in ('jobs', 'succeeded', 'fresh'))
     availability = ratio(sum(0 < r['status'] < 500 for r in rows), len(rows))
     latency = ratio(sum(r['seconds'] <= .25 for r in rows), len(rows))
-    freshness = ratio(fresh, succeeded)
+    freshness = ratio(fresh, succeeded) if counters else None
     cpu_seconds = gib_seconds = span = 0
     intervals = 0
-    for a, b in zip(samples, samples[1:]):
-        dt = b['unix'] - a['unix']
-        # Missing samples are a coverage gap, never evidence of zero resource use.
-        if dt <= 0 or dt > 30 or not a['containers'] or not b['containers']:
-            continue
-        cpu = [float(c['CPUPerc'].rstrip('%')) / 100 for c in a['containers']]
-        if any(not math.isfinite(v) or v < 0 for v in cpu):
-            raise ValueError('invalid CPU usage')
-        cpu_seconds += dt * sum(cpu)
-        gib_seconds += dt * sum(memory_gib(c['MemUsage']) for c in a['containers'])
-        span += dt
-        intervals += 1
-    if not intervals:
-        errors.append('no usable resource sample intervals')
-    resource = {'sample_span_s': span, 'usable_intervals': intervals,
+    largest_gap = None
+    window = coverage = None
+    start = stop = None
+    bounds_ok = (isinstance(boundaries, (tuple, list)) and len(boundaries) == 2
+                 and all(type(v) in (int, float) and math.isfinite(v) for v in boundaries) and boundaries[1] > boundaries[0])
+    if not bounds_ok:
+        errors.append('experiment boundaries (traffic_start_unix, traffic_stopped_unix) are missing or invalid: '
+                      'resource coverage cannot be established')
+    else:
+        start, stop = boundaries
+        window = stop - start
+    stamps = [x.get('unix') for x in samples]
+    chronology_ok = all(type(t) in (int, float) and math.isfinite(t) for t in stamps)
+    if not chronology_ok:
+        errors.append('resource sample timestamps are missing or not finite numbers')
+    elif any(b_ - a_ <= 0 for a_, b_ in zip(stamps, stamps[1:])):
+        chronology_ok = False
+        errors.append('resource sample timestamps are not strictly increasing (duplicate or backwards timestamp): '
+                      'the evidence is invalid and is not sorted or clamped')
+    elif not samples:
+        errors.append('no resource samples recorded')
+    if bounds_ok and chronology_ok and samples:
+        largest_gap = max(0, stamps[0] - start, stop - stamps[-1])
+        for a, b in zip(samples, samples[1:]):
+            dt = b['unix'] - a['unix']
+            if dt > MAX_SAMPLE_INTERVAL_S or not a['containers'] or not b['containers']:
+                largest_gap = max(largest_gap, dt)
+                continue
+            # Only the part of the interval inside the experiment boundaries counts, so samples outside it add no coverage.
+            lo, hi = max(a['unix'], start), min(b['unix'], stop)
+            if hi <= lo:
+                continue
+            seg = hi - lo
+            cpu = [float(c['CPUPerc'].rstrip('%')) / 100 for c in a['containers']]
+            if any(not math.isfinite(v) or v < 0 for v in cpu):
+                raise ValueError('invalid CPU usage')
+            cpu_seconds += seg * sum(cpu)
+            gib_seconds += seg * sum(memory_gib(c['MemUsage']) for c in a['containers'])
+            span += seg
+            intervals += 1
+        coverage = span / window
+        if not intervals:
+            errors.append('no usable resource sample intervals')
+        else:
+            if span < MIN_RESOURCE_COVERAGE * window - 1e-9:
+                errors.append(f'resource sampling coverage {coverage:.1%} of the {window:.0f} s experiment is below the required '
+                              f'{MIN_RESOURCE_COVERAGE:.0%} (usable {span:.0f} s)')
+        if largest_gap > MAX_SAMPLE_INTERVAL_S:
+            errors.append(f'largest sampling gap {largest_gap:.0f} s exceeds the {MAX_SAMPLE_INTERVAL_S} s limit')
+    resource_ok = bool(intervals) and chronology_ok and bounds_ok
+    intervals = intervals if resource_ok else 0
+    resource = {'sample_span_s': span if resource_ok else 0, 'usable_intervals': intervals,
+                'window_s': window, 'coverage_ratio': coverage if resource_ok else None, 'largest_gap_s': largest_gap,
                 'sample_count': len(samples),
                 'cpu_core_seconds': cpu_seconds if intervals else None,
                 'gib_hours': gib_seconds / 3600 if intervals else None,
-                'mean_cpu_cores': ratio(cpu_seconds, span),
-                'mean_memory_gib': ratio(gib_seconds, span),
-                'cpu_seconds_per_1000_succeeded': ratio(cpu_seconds * 1000, succeeded) if intervals else None,
-                'gib_hours_per_1000_succeeded': ratio(gib_seconds / 3.6, succeeded) if intervals else None}
+                'mean_cpu_cores': ratio(cpu_seconds, span) if intervals else None,
+                'mean_memory_gib': ratio(gib_seconds, span) if intervals else None,
+                'cpu_seconds_per_1000_succeeded': ratio(cpu_seconds * 1000, succeeded) if intervals and counters else None,
+                'gib_hours_per_1000_succeeded': ratio(gib_seconds / 3.6, succeeded) if intervals and counters else None}
     comparisons = {}
     for name, value in [('request_availability', availability), ('latency', latency), ('freshness', freshness)]:
         comparisons[name] = {'observed': value, 'target': SLOS[name],
@@ -86,7 +158,7 @@ def summarize(rows, incidents, samples, db):
             'successful_response_ratio': ratio(sum(200 <= r['status'] < 300 for r in rows), len(rows)),
             'under_250ms_ratio': latency, 'job_counts': db,
             'observed_completed_within_30s_ratio': freshness,
-            'accepted_work_completed_within_30s_ratio': ratio(fresh, jobs),
+            'accepted_work_completed_within_30s_ratio': ratio(fresh, jobs) if counters else None,
             'run_slo_comparison': comparisons, 'incidents': completed,
             'incomplete_incidents': [i for i in incidents if i.get('service') not in {c.get('service') for c in completed}],
             'resource_estimates': resource,
@@ -114,9 +186,11 @@ def main():
                 for name in ('requests', 'incidents', 'resources', 'database')]
         summary = json.loads((args.directory / 'summary.json').read_text())
         original_requests = len(data[0])
-        if 'traffic_start_unix' in summary:
+        # An invalid boundary is reported by summarize() as incomplete evidence; only a genuine number may filter the warm-up.
+        if type(summary.get('traffic_start_unix')) in (int, float) and math.isfinite(summary['traffic_start_unix']):
             data[0] = [r for r in data[0] if r['start'] >= summary['traffic_start_unix']]
-        report = summarize(*data)
+        boundaries = (summary.get('traffic_start_unix'), summary.get('traffic_stopped_unix'))
+        report = summarize(*data, boundaries)
         report['warmup_requests_excluded'] = original_requests - len(data[0])
         if summary.get('collection_errors'):
             report['evidence_errors'].extend(summary['collection_errors'])

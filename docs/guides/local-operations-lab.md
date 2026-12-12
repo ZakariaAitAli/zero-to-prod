@@ -23,6 +23,33 @@ tools/operations-lab-report .local/reports/operations/new-run
 Set `OPERATIONS_STATE` to an absolute dedicated private directory to relocate
 state.
 
+### Evidence contract of `tools/operations-lab-report`
+
+Incomplete evidence is reported as `evidence_complete: false` with the reasons in
+`evidence_errors`, and the command exits non-zero; `analysis.json` is still written.
+Whether the measured SLO targets were met is a separate result (`run_slo_comparison`):
+a run can have complete evidence and miss its targets.
+
+- `database.json` must hold all four counters `jobs`, `succeeded`, `accepted` and
+  `fresh` as non-negative integers (not strings, floats, booleans or null). A missing or
+  invalid counter makes the evidence incomplete and the dependent ratios unknown; it is
+  never read as zero. Counters that contradict each other (`fresh` above `succeeded`,
+  `succeeded` above `jobs`, or `succeeded + accepted` above `jobs`) abort the report with
+  `inconsistent job counters`.
+- Resource evidence contract (owner-approved). The experiment samples every 10 s.
+  Coverage is measured against the recorded experiment boundaries, `traffic_start_unix`
+  and `traffic_stopped_unix` in `summary.json`, so a late first sample or an early last
+  sample is missing coverage. Missing, non-numeric, non-finite or reversed boundaries make
+  the evidence incomplete; there is no fallback to the sampled window. Sample timestamps
+  must be strictly increasing: a duplicate or backwards timestamp makes the resource
+  evidence invalid (it is not sorted and coverage is not computed). A pair of consecutive
+  samples is usable when it is at most 30 s apart and both samples list containers;
+  anything else is a gap, never zero usage, and only the part of an interval inside the
+  boundaries counts. Evidence is incomplete when usable coverage of the experiment is below
+  95% (exactly 95% passes) or when any single gap exceeds 30 s (exactly 30 s passes). The
+  gaps from the start boundary to the first sample and from the last sample to the stop
+  boundary are included. Constants are at the top of `tools/operations-lab-report`.
+
 The application images come from the delivery build; the operations lab does not
 silently compile another application. Record the exact IDs, source and scans.
 The first start persists selected IDs in private `images.env`; subsequent

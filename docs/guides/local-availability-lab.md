@@ -19,7 +19,14 @@ python3 tools/availability-lab-experiments .local/reports/availability/new-run
 bash tools/availability-lab-local stop
 ```
 
-The output directory must not exist. By default the harness fences and retains
+The output directory must not exist. Safety and acceptance checks are explicit and
+stay effective under `python -O` and `PYTHONOPTIMIZE`: a failed check stops the run and
+writes `summary.json` with `"all_assertions_passed": false` and the reason, so a failure
+cannot leave a successful result. `all_assertions_passed: true` appears only after every
+check passed, all seven experiments are recorded and the mandatory cleanup (stopping the lab containers) succeeded.
+A non-success `summary.json` is written before the first experiment, so a killed or crashed run is never successful.
+If cleanup fails the run fails (nonzero exit, `cleanup` reports `FAILED`, never `stopped`); if an experiment also failed,
+its error stays the reported failure and the cleanup error is attached to it. By default the harness fences and retains
 the primary database and restores the verified copy into a fresh recovery
 volume. This is a recovery rehearsal, not a destructive DR exercise. The optional
 `--destroy-primary-volume` flag removes only the verified primary volume after
