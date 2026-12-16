@@ -194,6 +194,16 @@ jobs:
 
           echo "All Go files are correctly formatted."
 
+      - name: Verify Go toolchain alignment
+        working-directory: .
+        run: python3 scripts/test-go-toolchain-alignment.py
+
+      - name: Verify Go module metadata
+        run: |
+          go mod tidy -diff
+          go mod download
+          go mod verify
+
       - name: Reject reachable Go vulnerabilities
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
